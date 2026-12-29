@@ -4,7 +4,6 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>مشوار - تتبع السائق</title>
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
     html, body, #map { width: 100%; height: 100%; }
@@ -48,19 +47,6 @@
     }
     .refresh-btn { flex: 0.35; background: #2e7d32; }
     .call-btn { flex: 0.65; background: #1e88e5; }
-
-    .car-marker {
-      width: 46px;
-      height: 46px;
-      border-radius: 50%;
-      background: #ffffff;
-      border: 3px solid #1e88e5;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 24px;
-      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
-    }
   </style>
 </head>
 <body>
@@ -77,24 +63,12 @@
     <a class="call-btn" href="tel:0778085406">اتصال بالسائق 📞 (0778085406)</a>
   </div>
 
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script>
+    const GOOGLE_MAPS_API_KEY = "YOUR_GOOGLE_MAPS_API_KEY";
     const FIREBASE_URL = "https://deliverytracker-6c9e0-default-rtdb.firebaseio.com/driver.json";
     const REFRESH_MS = 30000;
 
-    const map = L.map("map", { zoomControl: false }).setView([32.1797, 36.16368], 13);
-    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-      maxZoom: 19,
-      attribution: "&copy; OpenStreetMap"
-    }).addTo(map);
-
-    const carIcon = L.divIcon({
-      className: "",
-      html: '<div class="car-marker">🚘</div>',
-      iconSize: [46, 46],
-      iconAnchor: [23, 23]
-    });
-
+    let map = null;
     let marker = null;
     let firstZoomDone = false;
     let timerId = null;
@@ -104,7 +78,32 @@
     const updatedEl = document.getElementById("updated");
     const refreshBtn = document.getElementById("refreshBtn");
 
+    function createCarIconDataUrl() {
+      const svg = `
+        <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+          <circle cx="32" cy="32" r="29" fill="#ffffff" stroke="#1e88e5" stroke-width="4"/>
+          <text x="32" y="42" text-anchor="middle" font-size="30">🚘</text>
+        </svg>
+      `;
+      return "data:image/svg+xml;charset=UTF-8," + encodeURIComponent(svg);
+    }
+
+    function initMap() {
+      const defaultCenter = { lat: 32.1797, lng: 36.16368 };
+      map = new google.maps.Map(document.getElementById("map"), {
+        center: defaultCenter,
+        zoom: 13,
+        disableDefaultUI: true,
+        zoomControl: true,
+        gestureHandling: "greedy"
+      });
+
+      fetchDriver();
+      scheduleAutoRefresh();
+    }
+
     async function fetchDriver() {
+      if (!map) return;
       try {
         const res = await fetch(`${FIREBASE_URL}?t=${Date.now()}`, { cache: "no-store" });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -129,17 +128,30 @@
         const lat = Number(data.lat);
         const lng = Number(data.lng);
         if (!Number.isNaN(lat) && !Number.isNaN(lng) && (lat !== 0 || lng !== 0)) {
+          const pos = { lat, lng };
           coordsEl.textContent = `الموقع: ${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+
           if (!marker) {
-            marker = L.marker([lat, lng], { icon: carIcon }).addTo(map);
+            marker = new google.maps.Marker({
+              position: pos,
+              map,
+              title: "موقع السائق",
+              icon: {
+                url: createCarIconDataUrl(),
+                scaledSize: new google.maps.Size(52, 52),
+                anchor: new google.maps.Point(26, 26)
+              }
+            });
           } else {
-            marker.setLatLng([lat, lng]);
+            marker.setPosition(pos);
           }
+
           if (!firstZoomDone) {
-            map.setView([lat, lng], 16);
+            map.setCenter(pos);
+            map.setZoom(16);
             firstZoomDone = true;
           } else {
-            map.panTo([lat, lng]);
+            map.panTo(pos);
           }
         } else {
           coordsEl.textContent = "الموقع: لم يتم استلام إحداثيات GPS بعد";
@@ -159,8 +171,16 @@
       scheduleAutoRefresh();
     });
 
-    fetchDriver();
-    scheduleAutoRefresh();
+    (function loadGoogleMaps() {
+      const script = document.createElement("script");
+      script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(GOOGLE_MAPS_API_KEY)}&callback=initMap&language=ar`;
+      script.async = true;
+      script.defer = true;
+      script.onerror = () => {
+        statusEl.textContent = "تعذر تحميل خرائط جوجل (تحقق من المفتاح أو الفوترة)";
+      };
+      document.head.appendChild(script);
+    })();
   </script>
 </body>
 </html>
