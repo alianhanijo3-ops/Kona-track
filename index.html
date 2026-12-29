@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>مشوار - تتبع السائق</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+    html, body, #map { width: 100%; height: 100%; }
+
+    .top-card {
+      position: fixed;
+      top: 14px;
+      left: 14px;
+      right: 14px;
+      z-index: 1000;
+      background: rgba(255, 255, 255, 0.96);
+      border-radius: 14px;
+      padding: 14px 16px;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.14);
+    }
+    .status { font-size: 17px; font-weight: 700; color: #111827; margin-bottom: 6px; }
+    .meta { font-size: 13px; color: #4b5563; line-height: 1.6; }
+
+    .bottom-bar {
+      position: fixed;
+      left: 14px;
+      right: 14px;
+      bottom: calc(16px + env(safe-area-inset-bottom));
+      z-index: 1000;
+      display: flex;
+      gap: 10px;
+    }
+    button, a.call-btn {
+      border: none;
+      border-radius: 12px;
+      height: 54px;
+      font-size: 15px;
+      font-weight: 700;
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-decoration: none;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18);
+      cursor: pointer;
+    }
+    .refresh-btn { flex: 0.35; background: #2e7d32; }
+    .call-btn { flex: 0.65; background: #1e88e5; }
+
+    .car-marker {
+      width: 46px;
+      height: 46px;
+      border-radius: 50%;
+      background: #ffffff;
+      border: 3px solid #1e88e5;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 24px;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+    }
+  </style>
+</head>
+<body>
+  <div class="top-card">
+    <div id="status" class="status">حالة السائق: جاري التحميل...</div>
+    <div id="coords" class="meta">الموقع: --</div>
+    <div id="updated" class="meta">آخر تحديث: --</div>
+  </div>
+
+  <div id="map"></div>
+
+  <div class="bottom-bar">
+    <button id="refreshBtn" class="refresh-btn" type="button">تحديث ↻</button>
+    <a class="call-btn" href="tel:0778085406">اتصال بالسائق 📞 (0778085406)</a>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    const FIREBASE_URL = "https://deliverytracker-6c9e0-default-rtdb.firebaseio.com/driver.json";
+    const REFRESH_MS = 30000;
+
+    const map = L.map("map", { zoomControl: false }).setView([32.1797, 36.16368], 13);
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 19,
+      attribution: "&copy; OpenStreetMap"
+    }).addTo(map);
+
+    const carIcon = L.divIcon({
+      className: "",
+      html: '<div class="car-marker">🚘</div>',
+      iconSize: [46, 46],
+      iconAnchor: [23, 23]
+    });
+
+    let marker = null;
+    let firstZoomDone = false;
+    let timerId = null;
+
+    const statusEl = document.getElementById("status");
+    const coordsEl = document.getElementById("coords");
+    const updatedEl = document.getElementById("updated");
+    const refreshBtn = document.getElementById("refreshBtn");
+
+    async function fetchDriver() {
+      try {
+        const res = await fetch(`${FIREBASE_URL}?t=${Date.now()}`, { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+
+        if (!data) {
+          statusEl.textContent = "حالة السائق: لا توجد بيانات في قاعدة البيانات";
+          coordsEl.textContent = "تأكد من تشغيل البث في تطبيق السائق";
+          return;
+        }
+
+        const status = data.status || "unknown";
+        if (status === "available") statusEl.textContent = "حالة السائق: فاضي 🟢";
+        else if (status === "busy") statusEl.textContent = "حالة السائق: مشغول 🔴";
+        else statusEl.textContent = `حالة السائق: ${status}`;
+
+        if (data.updated) {
+          const d = new Date(Number(data.updated));
+          updatedEl.textContent = "آخر تحديث: " + d.toLocaleTimeString("ar-JO", { hour12: false });
+        }
+
+        const lat = Number(data.lat);
+        const lng = Number(data.lng);
+        if (!Number.isNaN(lat) && !Number.isNaN(lng) && (lat !== 0 || lng !== 0)) {
+          coordsEl.textContent = `الموقع: ${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+          if (!marker) {
+            marker = L.marker([lat, lng], { icon: carIcon }).addTo(map);
+          } else {
+            marker.setLatLng([lat, lng]);
+          }
+          if (!firstZoomDone) {
+            map.setView([lat, lng], 16);
+            firstZoomDone = true;
+          } else {
+            map.panTo([lat, lng]);
+          }
+        } else {
+          coordsEl.textContent = "الموقع: لم يتم استلام إحداثيات GPS بعد";
+        }
+      } catch (err) {
+        statusEl.textContent = `تعذر جلب البيانات (${err.message})`;
+      }
+    }
+
+    function scheduleAutoRefresh() {
+      clearInterval(timerId);
+      timerId = setInterval(fetchDriver, REFRESH_MS);
+    }
+
+    refreshBtn.addEventListener("click", () => {
+      fetchDriver();
+      scheduleAutoRefresh();
+    });
+
+    fetchDriver();
+    scheduleAutoRefresh();
+  </script>
+</body>
+</html>
