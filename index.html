@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>مشوار - تتبع السائق</title>
+  <title>مشوار - تتبع السائق (بث حي)</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
@@ -20,7 +20,18 @@
       padding: 14px 16px;
       box-shadow: 0 6px 20px rgba(0, 0, 0, 0.14);
     }
-    .status { font-size: 17px; font-weight: 700; color: #111827; margin-bottom: 6px; }
+    .status-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+    .status { font-size: 17px; font-weight: 700; color: #111827; }
+    .live-badge {
+      font-size: 12px;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #e8f5e9;
+      color: #1b5e20;
+      white-space: nowrap;
+    }
+    .live-badge.offline { background: #fff3e0; color: #e65100; }
     .meta { font-size: 13px; color: #4b5563; line-height: 1.6; }
 
     .bottom-bar {
@@ -65,7 +76,10 @@
 </head>
 <body>
   <div class="top-card">
-    <div id="status" class="status">حالة السائق: جاري التحميل...</div>
+    <div class="status-row">
+      <div id="status" class="status">حالة السائق: جاري التحميل...</div>
+      <div id="liveBadge" class="live-badge offline">جاري الاتصال...</div>
+    </div>
     <div id="coords" class="meta">الموقع: --</div>
     <div id="updated" class="meta">آخر تحديث: --</div>
   </div>
@@ -79,12 +93,11 @@
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script>
-    const FIREBASE_URL = "https://deliverytracker-6c9e0-default-rtdb.firebaseio.com/driver.json";
-    const REFRESH_MS = 30000;
+    const FIREBASE_JSON_URL = "https://deliverytracker-6c9e0-default-rtdb.firebaseio.com/driver.json";
+    const FIREBASE_SSE_URL = `${FIREBASE_JSON_URL}?accept=sse`;
 
     const map = L.map("map", { zoomControl: false }).setView([32.1797, 36.16368], 13);
 
-    // طبقة أساسية مجانية مع بديل تلقائي إذا تأخر سيرفر OSM
     const osmLayer = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
       maxZoom: 19,
       attribution: "&copy; OpenStreetMap"
@@ -113,70 +126,146 @@
 
     let marker = null;
     let firstZoomDone = false;
-    let timerId = null;
+    let eventSource = null;
+    let reconnectTimer = null;
+    let currentData = {};
 
     const statusEl = document.getElementById("status");
+    const liveBadge = document.getElementById("liveBadge");
     const coordsEl = document.getElementById("coords");
     const updatedEl = document.getElementById("updated");
     const refreshBtn = document.getElementById("refreshBtn");
 
-    async function fetchDriver() {
+    function setLiveState(isLive, text) {
+      liveBadge.textContent = text;
+      liveBadge.classList.toggle("offline", !isLive);
+    }
+
+    function renderDriver(data) {
+      if (!data || typeof data !== "object") {
+        statusEl.textContent = "حالة السائق: لا توجد بيانات في قاعدة البيانات";
+        coordsEl.textContent = "تأكد من تشغيل البث في تطبيق السائق";
+        return;
+      }
+
+      const status = data.status || "unknown";
+      if (status === "available") statusEl.textContent = "حالة السائق: فاضي 🟢";
+      else if (status === "busy") statusEl.textContent = "حالة السائق: مشغول 🔴";
+      else statusEl.textContent = `حالة السائق: ${status}`;
+
+      if (data.updated) {
+        const d = new Date(Number(data.updated));
+        updatedEl.textContent = "آخر تحديث: " + d.toLocaleTimeString("ar-JO", { hour12: false });
+      }
+
+      const lat = Number(data.lat);
+      const lng = Number(data.lng);
+      if (!Number.isNaN(lat) && !Number.isNaN(lng) && (lat !== 0 || lng !== 0)) {
+        coordsEl.textContent = `الموقع: ${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+        if (!marker) {
+          marker = L.marker([lat, lng], { icon: carIcon }).addTo(map);
+        } else {
+          marker.setLatLng([lat, lng]);
+        }
+        if (!firstZoomDone) {
+          map.setView([lat, lng], 16);
+          firstZoomDone = true;
+        } else {
+          map.panTo([lat, lng], { animate: true, duration: 0.4 });
+        }
+      } else {
+        coordsEl.textContent = "الموقع: لم يتم استلام إحداثيات GPS بعد";
+      }
+    }
+
+    async function fetchSnapshot() {
       try {
-        const res = await fetch(`${FIREBASE_URL}?t=${Date.now()}`, { cache: "no-store" });
+        const res = await fetch(`${FIREBASE_JSON_URL}?t=${Date.now()}`, { cache: "no-store" });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
-
-        if (!data) {
-          statusEl.textContent = "حالة السائق: لا توجد بيانات في قاعدة البيانات";
-          coordsEl.textContent = "تأكد من تشغيل البث في تطبيق السائق";
-          return;
-        }
-
-        const status = data.status || "unknown";
-        if (status === "available") statusEl.textContent = "حالة السائق: فاضي 🟢";
-        else if (status === "busy") statusEl.textContent = "حالة السائق: مشغول 🔴";
-        else statusEl.textContent = `حالة السائق: ${status}`;
-
-        if (data.updated) {
-          const d = new Date(Number(data.updated));
-          updatedEl.textContent = "آخر تحديث: " + d.toLocaleTimeString("ar-JO", { hour12: false });
-        }
-
-        const lat = Number(data.lat);
-        const lng = Number(data.lng);
-        if (!Number.isNaN(lat) && !Number.isNaN(lng) && (lat !== 0 || lng !== 0)) {
-          coordsEl.textContent = `الموقع: ${lat.toFixed(5)}, ${lng.toFixed(5)}`;
-          if (!marker) {
-            marker = L.marker([lat, lng], { icon: carIcon }).addTo(map);
-          } else {
-            marker.setLatLng([lat, lng]);
-          }
-          if (!firstZoomDone) {
-            map.setView([lat, lng], 16);
-            firstZoomDone = true;
-          } else {
-            map.panTo([lat, lng]);
-          }
-        } else {
-          coordsEl.textContent = "الموقع: لم يتم استلام إحداثيات GPS بعد";
-        }
+        currentData = data || {};
+        renderDriver(currentData);
       } catch (err) {
         statusEl.textContent = `تعذر جلب البيانات (${err.message})`;
       }
     }
 
-    function scheduleAutoRefresh() {
-      clearInterval(timerId);
-      timerId = setInterval(fetchDriver, REFRESH_MS);
+    function applyPatch(path, value) {
+      if (!path || path === "/") {
+        currentData = value && typeof value === "object" ? value : {};
+      } else {
+        const parts = path.replace(/^\/+|\/+$/g, "").split("/");
+        let ref = currentData;
+        for (let i = 0; i < parts.length - 1; i++) {
+          if (!ref[parts[i]] || typeof ref[parts[i]] !== "object") ref[parts[i]] = {};
+          ref = ref[parts[i]];
+        }
+        const lastKey = parts[parts.length - 1];
+        if (value === null || value === undefined) delete ref[lastKey];
+        else ref[lastKey] = value;
+      }
+      renderDriver(currentData);
     }
 
-    refreshBtn.addEventListener("click", () => {
-      fetchDriver();
-      scheduleAutoRefresh();
+    function connectStream() {
+      clearTimeout(reconnectTimer);
+      if (eventSource) {
+        eventSource.close();
+        eventSource = null;
+      }
+
+      if (typeof EventSource === "undefined") {
+        setLiveState(false, "وضع عادي");
+        fetchSnapshot();
+        return;
+      }
+
+      setLiveState(false, "جاري البث...");
+      eventSource = new EventSource(FIREBASE_SSE_URL);
+
+      eventSource.addEventListener("put", (e) => {
+        setLiveState(true, "مباشر ●");
+        const payload = JSON.parse(e.data || "{}");
+        applyPatch(payload.path, payload.data);
+      });
+
+      eventSource.addEventListener("patch", (e) => {
+        setLiveState(true, "مباشر ●");
+        const payload = JSON.parse(e.data || "{}");
+        applyPatch(payload.path, payload.data);
+      });
+
+      eventSource.onerror = () => {
+        setLiveState(false, "إعادة اتصال...");
+        if (eventSource) {
+          eventSource.close();
+          eventSource = null;
+        }
+        fetchSnapshot();
+        reconnectTimer = setTimeout(connectStream, 3000);
+      };
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        clearTimeout(reconnectTimer);
+        if (eventSource) {
+          eventSource.close();
+          eventSource = null;
+        }
+      } else {
+        fetchSnapshot();
+        connectStream();
+      }
     });
 
-    fetchDriver();
-    scheduleAutoRefresh();
+    refreshBtn.addEventListener("click", () => {
+      fetchSnapshot();
+      connectStream();
+    });
+
+    fetchSnapshot();
+    connectStream();
   </script>
 </body>
 </html>
